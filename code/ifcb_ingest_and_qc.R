@@ -271,28 +271,28 @@ if (length(bins_to_process) > 0) {
                                        verbose = FALSE)
     
     # Keep only relevant information and NA coordinate if fix is older than 10 minutes
+    max_fix_age_min <- 10
+    
     hdr_data <- all_hdr_data %>%
       select(any_of(c("sample", "gpsLatitude", "gpsLongitude", "timestamp",
                       "date", "year", "month", "day", "time",
                       "ifcb_number", "gpsTimeFromFix"))) %>%
-      
-      # Ensure columns exist
       mutate(
-        gpsLatitude = if (!"gpsLatitude" %in% names(.)) NA_real_ else gpsLatitude,
-        gpsLongitude = if (!"gpsLongitude" %in% names(.)) NA_real_ else gpsLongitude,
+        gpsLatitude    = if (!"gpsLatitude" %in% names(.)) NA_real_ else gpsLatitude,
+        gpsLongitude   = if (!"gpsLongitude" %in% names(.)) NA_real_ else gpsLongitude,
         gpsTimeFromFix = if (!"gpsTimeFromFix" %in% names(.)) NA_character_ else gpsTimeFromFix
       ) %>%
-      
       mutate(
-        gpsTimeFromFix = as.POSIXct(gpsTimeFromFix,
-                                    format = "%b/%d/%Y %H:%M:%OS",
-                                    tz = "UTC"),
-        gpsLatitude = ifelse(abs(difftime(gpsTimeFromFix, timestamp, units = "mins")) > 10,
-                             NA, gpsLatitude),
-        gpsLongitude = ifelse(abs(difftime(gpsTimeFromFix, timestamp, units = "mins")) > 10,
-                              NA, gpsLongitude)
+        timestamp = as.POSIXct(timestamp, tz = "UTC"),
+        fix_time  = readr::parse_datetime(gpsTimeFromFix,
+                                          format = "%b/%d/%Y %H:%M:%OS",
+                                          locale = readr::locale(tz = "UTC")),
+        fix_age   = abs(as.numeric(difftime(fix_time, timestamp, units = "mins"))),
+        stale     = !is.na(fix_age) & fix_age > max_fix_age_min,
+        gpsLatitude  = if_else(stale, NA_real_, gpsLatitude),
+        gpsLongitude = if_else(stale, NA_real_, gpsLongitude)
       ) %>%
-      select(-gpsTimeFromFix)
+      select(-gpsTimeFromFix, -fix_time, -fix_age, -stale)
     
     # Identify rows in hdr_data where GPS latitude or longitude is missing
     missing_position <- hdr_data %>%
@@ -302,49 +302,57 @@ if (length(bins_to_process) > 0) {
     # If there are rows with missing GPS positions
     if (nrow(missing_position) > 0) {
       
-      # Set AWS flag
-      use_aws <- TRUE
+      # Empty result used if a source can't be read
+      empty_positions <- function(ts) {
+        tibble(timestamp = ts, gpsLatitude = NA_real_, gpsLongitude = NA_real_)
+      }
       
-      # Retrieve ferrybox positions for the timestamps of the missing GPS data
+      # 1. Primary source: SveaFB files
       ferrybox_positions <- tryCatch(
-        {
-          ifcb_get_ferrybox_data(
-            missing_position$timestamp,
-            ferrybox_path,
-            ship = "SveaAWS",
-            timestamp_param = "38067",
-            max_time_diff_min = 5
-          )
-        },
+        ifcb_get_ferrybox_data(missing_position$timestamp,
+                               ferrybox_path,
+                               max_time_diff_min = 5),
         error = function(e) {
-          use_aws <<- FALSE
-          ifcb_get_ferrybox_data(
-            missing_position$timestamp,
-            ferrybox_path,
-            max_time_diff_min = 5
-          )
+          warning("Could not read SveaFB data: ", conditionMessage(e))
+          empty_positions(missing_position$timestamp)
         }
-      )
+      ) %>%
+        mutate(source = if_else(!is.na(gpsLatitude) & !is.na(gpsLongitude),
+                                "SveaFB", NA_character_))
       
-      if (use_aws) {
-        # Identify rows that are missing after getting AWS data
-        still_missing_positions <- ferrybox_positions %>%
-          filter(is.na(gpsLatitude)) %>%
-          filter(is.na(gpsLongitude))
+      # 2. Secondary source: SveaAWS, only for timestamps FB could not fill
+      still_missing <- ferrybox_positions %>%
+        filter(is.na(gpsLatitude) | is.na(gpsLongitude)) %>%
+        pull(timestamp)
+      
+      if (length(still_missing) > 0) {
         
-        # Get data from SveaFB files
-        ferrybox_positions_fb <- ifcb_get_ferrybox_data( missing_position$timestamp,
-                                                         ferrybox_path,
-                                                         max_time_diff_min = 5) %>%
-          rename(gpsLatitude_fb = gpsLatitude,
-                 gpsLongitude_fb = gpsLongitude)
+        aws_positions <- tryCatch(
+          ifcb_get_ferrybox_data(still_missing,
+                                 ferrybox_path,
+                                 ship = "SveaFB",            # check: should this be your AWS prefix?
+                                 timestamp_param = "38067",
+                                 max_time_diff_min = 5),
+          error = function(e) {
+            warning("Could not read SveaAWS data: ", conditionMessage(e))
+            empty_positions(still_missing)
+          }
+        ) %>%
+          select(timestamp,
+                 gpsLatitude_aws = gpsLatitude,
+                 gpsLongitude_aws = gpsLongitude)
         
-        # Join with AWS data
+        # Fill gaps with AWS, replacing lat/lon as a pair so sources are never mixed
         ferrybox_positions <- ferrybox_positions %>%
-          left_join(ferrybox_positions_fb, by = "timestamp") %>%
-          mutate(gpsLatitude = coalesce(gpsLatitude, gpsLatitude_fb),
-                 gpsLongitude = coalesce(gpsLongitude, gpsLongitude_fb)) %>%
-          select(-gpsLongitude_fb, -gpsLatitude_fb)
+          left_join(aws_positions, by = "timestamp") %>%
+          mutate(
+            fill_aws     = (is.na(gpsLatitude) | is.na(gpsLongitude)) &
+              !is.na(gpsLatitude_aws) & !is.na(gpsLongitude_aws),
+            gpsLatitude  = if_else(fill_aws, gpsLatitude_aws, gpsLatitude),
+            gpsLongitude = if_else(fill_aws, gpsLongitude_aws, gpsLongitude),
+            source       = if_else(fill_aws, "SveaAWS", source)
+          ) %>%
+          select(-gpsLatitude_aws, -gpsLongitude_aws, -fill_aws)
       }
       
       # Rename GPS latitude and longitude columns in ferrybox_positions to avoid conflicts
@@ -357,14 +365,14 @@ if (length(bins_to_process) > 0) {
         left_join(ferrybox_positions, by = "timestamp") %>%
         mutate(gpsLatitude = coalesce(gpsLatitude, gpsLatitude_fb),
                gpsLongitude = coalesce(gpsLongitude, gpsLongitude_fb)) %>%
-        select(-gpsLongitude_fb, -gpsLatitude_fb) %>%
         filter(is.na(gpsLatitude)) %>%
         pull(sample)
       
-      # Add comment
+      # Add comment, including which ferrybox source was used
       ferrybox_positions <- ferrybox_positions %>%
         filter(!is.na(gpsLatitude_fb)) %>%
-        mutate(comment = "GPS location originates from ferrybox data")
+        mutate(comment = paste0("GPS location originates from ferrybox data (", source, ")")) %>%
+        select(-source)
       
       # Merge hdr_data with ferrybox_positions based on timestamps
       hdr_data <- hdr_data %>%
@@ -374,7 +382,6 @@ if (length(bins_to_process) > 0) {
         mutate(gpsLatitude = coalesce(gpsLatitude, gpsLatitude_fb),
                gpsLongitude = coalesce(gpsLongitude, gpsLongitude_fb)) %>%
         select(-gpsLongitude_fb, -gpsLatitude_fb)
-      
     }
     
     # Add position and PSD flags to metadata
